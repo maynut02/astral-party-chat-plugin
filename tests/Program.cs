@@ -279,14 +279,14 @@ var tests = new List<(string Name, Func<Task> Run)>
     }),
     ("Permanent presence errors wait for a changed game state", async () =>
     {
-        using var f = new Fixture(); f.Start(character: "spectator"); await f.Joined();
+        using var f = new Fixture(); f.Start(character: "101", order: "P1"); await f.Joined();
         var socket = f.Latest; socket.AutoPresence = false;
-        f.Start(character: "102"); await Check.Eventually(() => socket.Count("SET_CHARACTER") == 1);
-        socket.Feed(new { type = "ERROR", code = "INVALID_CHARACTER", message = "invalid character" });
-        await Task.Delay(100); for (var i = 0; i < 50; i++) f.Start(character: "102");
-        Check.True(socket.Count("SET_CHARACTER") == 1, "Rejected presence retried continuously.");
-        socket.AutoPresence = true; f.Start(character: "103");
-        await Check.Eventually(() => socket.Character == "103");
+        f.Start(character: "101", order: "P2"); await Check.Eventually(() => socket.Count("SET_ORDER") == 1);
+        socket.Feed(new { type = "ERROR", code = "INVALID_ORDER", message = "invalid order" });
+        await Task.Delay(100); for (var i = 0; i < 50; i++) f.Start(character: "101", order: "P2");
+        Check.True(socket.Count("SET_ORDER") == 1, "Rejected presence retried continuously.");
+        socket.AutoPresence = true; f.Start(character: "101", order: "P3");
+        await Check.Eventually(() => socket.Order == "P3");
     }),
     ("Chat ERROR correlates clientMessageId without cancelling presence", async () =>
     {
@@ -595,6 +595,186 @@ tests.Add(("Missing game information stops stale identity and reconnects after s
     f.Start(order: "P4", nickname: "복원된 인게임닉"); await f.Joined();
     Check.True(f.Latest.Nickname == "복원된 인게임닉" && f.Latest.Order == "P4", "Reconnect reused stale player details.");
     Check.True(f.Handler.RoomBodies.Last().GetProperty("roomId").GetString() == "123456", "Reconnect joined another room.");
+}));
+tests.Add(("Protocol validates forward-compatible character IDs and safe image URLs", () =>
+{
+    foreach (var valid in new[] { "1", "101", "130", "307", "308", "309", "999", "999999" })
+    {
+        Check.True(PartyProtocol.IsPlayableCharacterId(valid), $"Expected {valid} to be playable.");
+        Check.True(PartyProtocol.NormalizeCharacter($" {valid} ") == valid, $"Expected {valid} to normalize cleanly.");
+        Check.True(PartyProtocol.FormatFallbackCharacterName(valid) == "캐릭터 #" + valid, $"Wrong fallback name for {valid}.");
+        Check.True(PartyProtocol.GetCharacterImageUrl(valid) == $"https://file.maynutlab.com/character/UT_Item_Hero_{valid}.png",
+            $"Wrong default image URL for {valid}.");
+    }
+    Check.True(PartyProtocol.IsPlayableHeroId(1) && PartyProtocol.IsPlayableHeroId(307) && PartyProtocol.IsPlayableHeroId(999_999),
+        "Valid positive hero IDs were rejected.");
+    Check.True(!PartyProtocol.IsPlayableHeroId(0) && !PartyProtocol.IsPlayableHeroId(-1) && !PartyProtocol.IsPlayableHeroId(1_000_000),
+        "Out-of-range hero IDs were accepted.");
+    Check.True(PartyProtocol.NormalizeCharacter(" unselected ") == "unselected"
+        && PartyProtocol.FormatFallbackCharacterName("unselected") == "미선택"
+        && PartyProtocol.GetCharacterImageUrl("unselected") == "", "Unselected contract mismatch.");
+    Check.True(PartyProtocol.NormalizeCharacter(" spectator ") == "spectator"
+        && PartyProtocol.FormatFallbackCharacterName("spectator") == "관전"
+        && PartyProtocol.GetCharacterImageUrl("spectator") == "", "Spectator contract mismatch.");
+    foreach (var invalid in new[] { "", "0", "0101", "-1", "1000000", "１０１", "../307", "invalid", " 101 " })
+        Check.True(!PartyProtocol.IsPlayableCharacterId(invalid), $"Malformed character ID {invalid} was marked playable.");
+    foreach (var invalid in new[] { "", "0", "0101", "-1", "1000000", "１０１", "../307", "invalid" })
+        Check.True(PartyProtocol.NormalizeCharacter(invalid) == "spectator", $"Malformed character ID {invalid} did not normalize to spectator.");
+    Check.True(PartyProtocol.TryNormalizeCharacterImageUrl("https://file.maynutlab.com/character/UT_Item_Hero_307.png", out var ok1)
+        && ok1 == "https://file.maynutlab.com/character/UT_Item_Hero_307.png", "Valid CDN image URL rejected.");
+    Check.True(PartyProtocol.TryNormalizeCharacterImageUrl("https://astral.maynutlab.com/images/hero_307.png", out var ok2)
+        && ok2 == "https://astral.maynutlab.com/images/hero_307.png", "Valid site image URL rejected.");
+    foreach (var badUrl in new[]
+    {
+        "", "http://file.maynutlab.com/character/UT_Item_Hero_307.png",
+        "https://evil.example/character/UT_Item_Hero_307.png",
+        "https://file.maynutlab.com:8443/character/UT_Item_Hero_307.png",
+        "https://user@file.maynutlab.com/character/UT_Item_Hero_307.png",
+        "https://file.maynutlab.com/character/UT_Item_Hero_307.png?v=1",
+        "https://file.maynutlab.com/character/UT_Item_Hero_307.png#hash",
+        "https://file.maynutlab.com/character/../secret.png",
+        "https://file.maynutlab.com/character/UT_Item_Hero_307.jpg",
+        "https://file.maynutlab.com/character/" + new string('a', 260) + ".png"
+    })
+        Check.True(!PartyProtocol.TryNormalizeCharacterImageUrl(badUrl, out _), $"Unsafe image URL accepted: {badUrl}");
+    return Task.CompletedTask;
+}));
+tests.Add(("Unknown playable character IDs display fallback label and refresh after cooldown", async () =>
+{
+    var includeNewHero = false;
+    using var f = new Fixture(characterNamesRefreshCooldown: TimeSpan.FromMilliseconds(80));
+    f.Handler.RespondCharacters = (_, _) => Task.FromResult(FakeHttp.Response(HttpStatusCode.OK,
+        includeNewHero
+            ? "[{\"id\":\"101\",\"name\":\"test hero\",\"image\":\"https://file.maynutlab.com/character/UT_Item_Hero_101.png\"},{\"id\":\"309\",\"name\":\"신규 영웅\",\"image\":\"https://file.maynutlab.com/character/UT_Item_Hero_309.png\"}]"
+            : "[{\"id\":\"101\",\"name\":\"test hero\"}]"));
+    f.Start(character: "101", order: "P1");
+    await f.Joined();
+    Check.True(f.Handler.CharacterRequests == 1, "Initial character list was not fetched once.");
+    f.Latest.Feed(new
+    {
+        type = "CHAT",
+        message = new
+        {
+            kind = "chat", id = "new-hero-msg", text = "hello from 309",
+            participant = new { id = "peer-1", nickname = "peer", characterId = "309", order = "P2" }
+        }
+    });
+    await Check.Eventually(() => f.Client.GetUiSnapshot().Messages.Any(m => m.Id == "new-hero-msg"));
+    var before = f.Client.GetUiSnapshot().Messages.Single(m => m.Id == "new-hero-msg");
+    Check.True(before.CharacterId == "309" && before.CharacterName == "캐릭터 #309",
+        $"Unknown playable hero rendered as '{before.CharacterName}' instead of fallback label.");
+    Check.True(f.Handler.CharacterRequests == 1, "Character refresh bypassed cooldown.");
+
+    includeNewHero = true;
+    await Check.Eventually(() => f.Handler.CharacterRequests == 2
+        && f.Client.GetUiSnapshot().Messages.Single(m => m.Id == "new-hero-msg").CharacterName == "신규 영웅");
+    var urlRevision = -1;
+    Check.True(f.Client.TryGetCharacterImageUrls(ref urlRevision, out var urls)
+        && urls.TryGetValue("309", out var imageUrl)
+        && imageUrl == "https://file.maynutlab.com/character/UT_Item_Hero_309.png",
+        "Refreshed character image URL was not exposed.");
+    await Task.Delay(150);
+    Check.True(f.Handler.CharacterRequests == 2, "Known characters continued triggering refreshes.");
+}));
+tests.Add(("JOIN INVALID_CHARACTER on a playable numeric ID falls back to unselected while preserving order", async () =>
+{
+    using var f = new Fixture();
+    f.ConfigureSocket = socket =>
+    {
+        socket.OnSend = payload =>
+        {
+            if (payload.GetProperty("type").GetString() == "JOIN"
+                && payload.GetProperty("characterId").GetString() == "309")
+            {
+                socket.AutoJoin = false;
+                socket.Feed(new { type = "ERROR", code = "INVALID_CHARACTER", message = "unsupported hero" });
+            }
+            return Task.CompletedTask;
+        };
+    };
+    f.Start(character: "309", order: "P3", nickname: "신규픽");
+    await f.Joined();
+    Check.True(f.Sockets.Count == 2, "JOIN did not fall back on a fresh socket.");
+    Check.True(f.Latest.Character == "unselected" && f.Latest.Order == "P3",
+        "JOIN fallback lost pick order or did not use unselected.");
+    for (var i = 0; i < 20; i++) f.Start(character: "309", order: "P3", nickname: "신규픽");
+    await Task.Delay(80);
+    Check.True(f.Latest.Count("SET_CHARACTER") == 0 && f.Sockets.Count == 2,
+        "Rejected character was retried after JOIN fallback.");
+    f.Client.SendChat("still chatting");
+    await Check.Eventually(() => f.Client.GetUiSnapshot().Messages.Any(m => m.Text == "still chatting" && !m.Id.StartsWith("local:")));
+    var sent = f.Client.GetUiSnapshot().Messages.Single(m => m.Text == "still chatting");
+    Check.True(sent.CharacterId == "unselected" && sent.CharacterName == "미선택" && sent.Order == "P3",
+        "Fallback chat message metadata mismatched.");
+}));
+tests.Add(("JOIN INVALID_CHARACTER on unselected stops fatally without looping", async () =>
+{
+    using var f = new Fixture();
+    f.ConfigureSocket = socket =>
+    {
+        socket.AutoJoin = false;
+        socket.OnSend = payload =>
+        {
+            if (payload.GetProperty("type").GetString() == "JOIN")
+                socket.Feed(new { type = "ERROR", code = "INVALID_CHARACTER", message = "all rejected" });
+            return Task.CompletedTask;
+        };
+    };
+    f.Start(character: "309", order: "P2");
+    await Check.Eventually(() => f.Sockets.Count == 2 && f.Client.GetUiSnapshot().Status == "all rejected");
+    await Task.Delay(120);
+    Check.True(f.Sockets.Count == 2, "JOIN fallback looped after unselected was also rejected.");
+}));
+tests.Add(("SET_CHARACTER INVALID_CHARACTER falls back to unselected without disconnecting or looping", async () =>
+{
+    using var f = new Fixture();
+    f.Start(character: "101", order: "P3");
+    await f.Joined();
+    var socket = f.Latest;
+    socket.OnSend = payload =>
+    {
+        if (payload.GetProperty("type").GetString() == "SET_CHARACTER"
+            && payload.GetProperty("characterId").GetString() == "309")
+        {
+            socket.AutoPresence = false;
+            socket.Feed(new { type = "ERROR", code = "INVALID_CHARACTER", message = "unsupported hero" });
+        }
+        else
+        {
+            socket.AutoPresence = true;
+        }
+        return Task.CompletedTask;
+    };
+    f.Start(character: "309", order: "P3");
+    await Check.Eventually(() => socket.Character == "unselected" && f.Client.GetUiSnapshot().Status == "연결됨");
+    Check.True(f.Sockets.Count == 1 && socket.Order == "P3", "SET_CHARACTER fallback disconnected or lost pick order.");
+    Check.True(socket.Count("SET_CHARACTER") == 2, "Expected exactly 309 followed by unselected.");
+    for (var i = 0; i < 30; i++) f.Start(character: "309", order: "P3");
+    await Task.Delay(80);
+    Check.True(socket.Count("SET_CHARACTER") == 2, "Rejected character retried on repeated game ticks.");
+    f.Client.SendChat("alive after fallback");
+    await Check.Eventually(() => f.Client.GetUiSnapshot().Messages.Any(m => m.Text == "alive after fallback" && !m.Id.StartsWith("local:")));
+    f.Start(character: "103", order: "P3");
+    await Check.Eventually(() => socket.Character == "103");
+}));
+tests.Add(("SET_CHARACTER INVALID_CHARACTER stops without looping when unselected is also rejected", async () =>
+{
+    using var f = new Fixture();
+    f.Start(character: "101", order: "P3");
+    await f.Joined();
+    var socket = f.Latest;
+    socket.AutoPresence = false;
+    socket.OnSend = payload =>
+    {
+        if (payload.GetProperty("type").GetString() == "SET_CHARACTER")
+            socket.Feed(new { type = "ERROR", code = "INVALID_CHARACTER", message = "all rejected" });
+        return Task.CompletedTask;
+    };
+    f.Start(character: "309", order: "P3");
+    await Check.Eventually(() => socket.Count("SET_CHARACTER") == 2 && f.Client.GetUiSnapshot().Status.Contains("all rejected"));
+    await Task.Delay(120);
+    for (var i = 0; i < 30; i++) f.Start(character: "309", order: "P3");
+    Check.True(socket.Count("SET_CHARACTER") == 2, "SET_CHARACTER fallback looped after unselected was rejected.");
 }));
 
 var failures = 0;

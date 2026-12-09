@@ -88,9 +88,9 @@ internal sealed class GameStateReader
         }
         if (mode >= 3 && heroId == 0) return Pending();
         // WAIT does not confirm a new hero; CHOICE can have no selection yet.
+        if (heroId != 0 && !PartyProtocol.IsPlayableHeroId(heroId))
+            return Pending(); // Invalid hero IDs must never masquerade as an observer.
         var character = heroId == 0 ? "unselected" : heroId.ToString(CultureInfo.InvariantCulture);
-        if (character != "unselected" && PartyProtocol.NormalizeCharacter(character) == "spectator")
-            return Pending(); // Unknown new game character must never masquerade as an observer.
         var nickname = _data.InvokeString(self, "GetNick", false);
         if (string.IsNullOrWhiteSpace(nickname)) return Pending();
         return new ChatGameState

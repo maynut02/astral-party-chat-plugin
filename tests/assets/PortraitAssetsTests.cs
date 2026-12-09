@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Net;
+using System.Net.Http;
 using UnityEngine;
 
 namespace AstralPartyChatPlugin;
@@ -10,7 +12,8 @@ internal static partial class ChatOverlay
     private static readonly List<FguiNode> _chatTexts = new();
     private static readonly Dictionary<string, Texture> PublishedTextures = new();
     private static readonly List<bool> RenderRequests = new();
-    private static bool HasCharacterPortrait(string? id) => PartyProtocol.NormalizeCharacter(id) is not ("spectator" or "unselected");
+    private static bool HasCharacterPortrait(string? id) =>
+        PartyProtocol.IsPlayableCharacterId(PartyProtocol.NormalizeCharacter(id));
     private static void RefreshRenderedCharacterImage(string id, Texture texture) => PublishedTextures[id] = texture;
     private static void ClearRenderedTexture(Texture texture)
     {
@@ -218,6 +221,96 @@ internal static partial class ChatOverlay
                 EnsureAssetsRunning();
                 var replacement = GetChatIconTexture();
                 Require(!ReferenceEquals(texture, replacement) && ImageConversion.DecodeCalls == 2, "Restart reused the destroyed messages icon.");
+            }),
+            ("missing portraits (HTTP 404) apply exponential backoff and recover when available", () =>
+            {
+                var requests = new List<string>();
+                var responses = new Queue<HttpResponseMessage>();
+                for (var i = 0; i < 4; i++)
+                    responses.Enqueue(new HttpResponseMessage(HttpStatusCode.NotFound));
+                responses.Enqueue(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+                responses.Enqueue(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(PngHeader()) });
+                using var handler = new FakePortraitHttpHandler(request =>
+                {
+                    requests.Add(request.RequestUri!.AbsoluteUri);
+                    return responses.Dequeue();
+                });
+                var originalHttp = CharacterImageHttp;
+                using var testHttp = CreateCharacterImageHttp(handler);
+                CharacterImageHttp = testHttp;
+                try
+                {
+                    var expectedBounds = new (double MinSeconds, double MaxSeconds)[]
+                    {
+                        (50, 70),
+                        (290, 310),
+                        (890, 910),
+                        (890, 910)
+                    };
+                    foreach (var (minSeconds, maxSeconds) in expectedBounds)
+                    {
+                        Require(TryReserveCharacterImageRequest("309", out var generation, out var token), "404 retry could not be reserved.");
+                        DownloadCharacterImageAsync("309", generation, token).GetAwaiter().GetResult();
+                        Require(!CharacterImageRequested.ContainsKey("309"), "404 left in-flight reservation stuck.");
+                        Require(CharacterImageRetryAfter.TryGetValue("309", out var retryAfter), "404 did not record backoff.");
+                        var remaining = (retryAfter - DateTime.UtcNow).TotalSeconds;
+                        Require(remaining >= minSeconds && remaining <= maxSeconds,
+                            $"404 backoff expected {minSeconds}..{maxSeconds}s, got {remaining:F1}s.");
+                        Require(!TryReserveCharacterImageRequest("309", out _, out _), "404 backoff was bypassed.");
+                        CharacterImageRetryAfter["309"] = DateTime.UtcNow.AddSeconds(-1);
+                    }
+
+                    Require(TryReserveCharacterImageRequest("308", out var errGen, out var errToken), "500 retry could not be reserved.");
+                    DownloadCharacterImageAsync("308", errGen, errToken).GetAwaiter().GetResult();
+                    var transientRemaining = (CharacterImageRetryAfter["308"] - DateTime.UtcNow).TotalSeconds;
+                    Require(transientRemaining >= 10 && transientRemaining <= 20,
+                        $"Transient 500 error expected ~15s retry, got {transientRemaining:F1}s.");
+                    Require(!CharacterImageNotFoundAttempts.ContainsKey("308"), "Transient 500 incremented 404 backoff counter.");
+
+                    Require(TryReserveCharacterImageRequest("309", out var okGen, out var okToken), "Recovery attempt could not be reserved.");
+                    DownloadCharacterImageAsync("309", okGen, okToken).GetAwaiter().GetResult();
+                    ProcessCharacterImageDownloads();
+                    Require(TryGetCharacterTexture("309", out var recovered) && recovered != null, "Recovered portrait was not decoded.");
+                    Require(!CharacterImageNotFoundAttempts.ContainsKey("309"), "Successful decode did not clear 404 backoff counter.");
+                    Require(requests.First() == "https://file.maynutlab.com/character/UT_Item_Hero_309.png",
+                        "Default portrait URL did not match expected R2 path.");
+                }
+                finally
+                {
+                    CharacterImageHttp = originalHttp;
+                }
+            }),
+            ("character image URLs prefer validated server entries and reject untrusted URLs", () =>
+            {
+                Require(ResolveCharacterImageUrl("309") == "https://file.maynutlab.com/character/UT_Item_Hero_309.png",
+                    "Fallback portrait URL mismatch.");
+                Require(TryReserveCharacterImageRequest("309", out var generation, out _), "Initial request could not be reserved.");
+                MarkCharacterImageFailure("309", generation, notFound: true);
+                Require(!TryReserveCharacterImageRequest("309", out _, out _), "404 cooldown was not active.");
+
+                // Re-setting the identical default URL keeps 404 backoff intact.
+                SetCharacterImageUrls(new Dictionary<string, string>
+                {
+                    ["309"] = "https://file.maynutlab.com/character/UT_Item_Hero_309.png"
+                });
+                Require(!TryReserveCharacterImageRequest("309", out _, out _), "Unchanged URL cleared 404 backoff.");
+
+                // Updating to a different validated URL clears 404 backoff immediately; untrusted URLs are ignored.
+                SetCharacterImageUrls(new Dictionary<string, string>
+                {
+                    ["309"] = "https://astral.maynutlab.com/character/hero_309.png",
+                    ["308"] = "https://evil.example/character/UT_Item_Hero_308.png",
+                    ["../307"] = "https://file.maynutlab.com/character/UT_Item_Hero_307.png"
+                });
+                Require(ResolveCharacterImageUrl("309") == "https://astral.maynutlab.com/character/hero_309.png",
+                    "Validated server portrait URL was not applied.");
+                Require(ResolveCharacterImageUrl("308") == "https://file.maynutlab.com/character/UT_Item_Hero_308.png",
+                    "Untrusted server portrait URL was not rejected.");
+                Require(TryReserveCharacterImageRequest("309", out _, out _),
+                    "Changed server portrait URL did not clear stale 404 backoff.");
+                ShutdownAssets();
+                Require(CharacterImageUrls.Count == 0 && CharacterImageNotFoundAttempts.Count == 0,
+                    "Shutdown did not clear character image URLs and 404 attempts.");
             })
         };
         foreach (var (name, run) in checks)
@@ -229,5 +322,13 @@ internal static partial class ChatOverlay
         }
         Console.WriteLine($"{passed}/{checks.Length} production portrait asset checks passed. Native cleanup is simulated; no game or network was used.");
         return 0;
+    }
+
+    private sealed class FakePortraitHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _respond;
+        public FakePortraitHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) => _respond = respond;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_respond(request));
     }
 }

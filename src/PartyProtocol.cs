@@ -12,12 +12,26 @@ internal static class PartyProtocol
 {
     public const int HistoryLimit = 300;
     public const int MaxTextLength = 1000;
-    private static readonly HashSet<string> CharacterIds = new(
-        Enumerable.Range(101, 30).Concat(Enumerable.Range(301, 6)).Select(id => id.ToString()),
-        StringComparer.Ordinal);
+    public const int MinPlayableHeroId = 1;
+    public const int MaxPlayableHeroId = 999_999;
+    public const int MaxCharacterImageUrlLength = 256;
+    public const string CharacterImageBaseUrl = "https://file.maynutlab.com/character/";
 
     public static bool IsRoomId(string value) => value.Length == 6
         && value.All(character => character is >= '0' and <= '9');
+
+    public static bool IsPlayableHeroId(int heroId) =>
+        heroId is >= MinPlayableHeroId and <= MaxPlayableHeroId;
+
+    // Canonical positive ASCII integer string matching /^[1-9][0-9]{0,5}$/.
+    public static bool IsPlayableCharacterId(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 6) return false;
+        if (value[0] is < '1' or > '9') return false;
+        for (var index = 1; index < value.Length; index++)
+            if (value[index] is < '0' or > '9') return false;
+        return true;
+    }
 
     public static int TextLength(string value)
     {
@@ -41,8 +55,46 @@ internal static class PartyProtocol
     public static string NormalizeCharacter(string? value)
     {
         var normalized = value?.Trim() ?? string.Empty;
-        if (normalized == "unselected") return normalized;
-        return CharacterIds.Contains(normalized) ? normalized : "spectator";
+        if (normalized is "unselected" or "spectator") return normalized;
+        return IsPlayableCharacterId(normalized) ? normalized : "spectator";
+    }
+
+    public static string FormatFallbackCharacterName(string? characterId)
+    {
+        var normalized = NormalizeCharacter(characterId);
+        if (normalized == "spectator") return "관전";
+        if (normalized == "unselected") return "미선택";
+        return "캐릭터 #" + normalized;
+    }
+
+    public static string GetCharacterImageUrl(string? characterId)
+    {
+        var normalized = NormalizeCharacter(characterId);
+        if (!IsPlayableCharacterId(normalized)) return string.Empty;
+        return CharacterImageBaseUrl + "UT_Item_Hero_" + normalized + ".png";
+    }
+
+    public static bool TryNormalizeCharacterImageUrl(string? value, out string url)
+    {
+        url = string.Empty;
+        var trimmed = value?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0 || trimmed.Length > MaxCharacterImageUrlLength) return false;
+        if (trimmed.Contains("..", StringComparison.Ordinal)
+            || trimmed.Contains('\\', StringComparison.Ordinal)
+            || trimmed.Contains('?', StringComparison.Ordinal)
+            || trimmed.Contains('#', StringComparison.Ordinal))
+            return false;
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!uri.IsDefaultPort || uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0) return false;
+        if (!string.Equals(uri.Host, "file.maynutlab.com", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(uri.Host, "astral.maynutlab.com", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!uri.AbsolutePath.StartsWith("/", StringComparison.Ordinal)
+            || !uri.AbsolutePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            return false;
+        url = uri.AbsoluteUri;
+        return true;
     }
 
     public static string NormalizeOrder(string? value)
@@ -61,6 +113,7 @@ internal sealed class PartyChatOptions
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(5);
     public TimeSpan MaxRetryDelay { get; init; } = TimeSpan.FromSeconds(15);
     public TimeSpan RateLimitRetryDelay { get; init; } = TimeSpan.FromMinutes(1);
+    public TimeSpan CharacterNamesRefreshCooldown { get; init; } = TimeSpan.FromMinutes(5);
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(15);
     public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan JoinTimeout { get; init; } = TimeSpan.FromSeconds(15);

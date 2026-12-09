@@ -9,6 +9,7 @@ internal static class PortraitStateTests
     internal static void Run()
     {
         Check.Run("unselected and spectator labels never request portraits", SpecialStatesHaveNoPortrait);
+        Check.Run("unknown playable character ids render fallback label and request portraits", UnknownPlayableCharacterFallback);
         Check.Run("exact-ID CDN retries update retained portrait rows in place", ExactIdRetryUpdatesInPlace);
         Check.Run("each room-selection-play phase clears stale textures and restores exact IDs", StaleTexturesAreReconciledInEveryPhase);
         Check.Run("selection and deselection preserve identity while replacing presentation", SelectionTransitions);
@@ -70,6 +71,18 @@ internal static class PortraitStateTests
             Check.Equal(0, ChatOverlay.CharacterImageRequests.Count, "special states never request CDN assets");
             Same(row.Root, ChatOverlay.InspectRows().Single().Root, "special-state refresh retains row");
         }
+    }
+
+    private static void UnknownPlayableCharacterFallback()
+    {
+        ChatOverlay.ResetHarness();
+        SetMessages(Message("309", ""));
+        var row = ChatOverlay.InspectRows().Single();
+        Check.Equal("P2 · 캐릭터 #309", Label(row), "unknown playable ID must never render as spectator");
+        Check.True(ChatOverlay.CharacterImageRequests.Contains("309"), "unknown playable ID must still request its portrait");
+        var texture = new Texture();
+        ChatOverlay.DeliverPortrait("309", texture);
+        AssertPortrait(ChatOverlay.InspectRows().Single(), texture, "portrait delivered for new playable ID");
     }
 
     private static void ExactIdRetryUpdatesInPlace()

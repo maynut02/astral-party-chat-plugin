@@ -25,6 +25,7 @@ public sealed partial class AstralPartyChatPlugin : BasePlugin
     private Harmony? _harmony;
     private PartyChatClient? _client;
     private int _lastUiRevision = -1;
+    private int _lastCharacterImageUrlsRevision = -1;
     private string _lastUiStatus = string.Empty;
     private int _lastTickFrame = -1;
     private PluginUpdateClient? _updates;
@@ -85,6 +86,7 @@ public sealed partial class AstralPartyChatPlugin : BasePlugin
         ChatOverlay.Shutdown();
         GameChatRuntime.Shutdown();
         _lastUiRevision = -1;
+        _lastCharacterImageUrlsRevision = -1;
         _lastUiStatus = string.Empty;
         _lastTickFrame = -1;
         _lastStageError.Clear();
@@ -214,6 +216,18 @@ public sealed partial class AstralPartyChatPlugin : BasePlugin
             catch (Exception ex)
             {
                 LogStageError("status-ui", ex);
+            }
+        }
+
+        if (client.TryGetCharacterImageUrls(ref _lastCharacterImageUrlsRevision, out var characterImageUrls))
+        {
+            try
+            {
+                ChatOverlay.SetCharacterImageUrls(characterImageUrls);
+            }
+            catch (Exception ex)
+            {
+                LogStageError("character-images-ui", ex);
             }
         }
 

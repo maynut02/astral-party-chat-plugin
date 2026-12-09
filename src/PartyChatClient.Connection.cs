@@ -23,7 +23,7 @@ internal sealed partial class PartyChatClient
                 var delay = TimeSpan.Zero;
                 try
                 {
-                    await EnsureCharacterNamesAsync(session).ConfigureAwait(false);
+                    await RefreshCharacterNamesAsync(session).ConfigureAwait(false);
                     if (!session.RoomEnsured)
                         await EnsureRoomAsync(session).ConfigureAwait(false);
                     SetStatus(session, attempt == 0 ? "채팅 서버 연결 중" : "채팅 서버 재연결 중");
@@ -50,13 +50,15 @@ internal sealed partial class PartyChatClient
                     lock (_gate)
                     {
                         if (!IsCurrentConnectionLocked(connection)) return;
+                        var joinCharacter = EffectiveCharacterLocked(session);
+                        connection.JoinCharacter = joinCharacter;
                         var payload = new System.Collections.Generic.Dictionary<string, object?>
                         {
                             ["type"] = "JOIN", ["roomId"] = session.RoomId,
-                            ["nickname"] = session.Nickname, ["characterId"] = _desiredCharacter
+                            ["nickname"] = session.Nickname, ["characterId"] = joinCharacter
                         };
                         // Server rejects null for a non-spectator order; omit an unknown order.
-                        if (_desiredCharacter == "spectator") payload["order"] = null;
+                        if (joinCharacter == "spectator") payload["order"] = null;
                         else if (_desiredOrder.Length > 0) payload["order"] = _desiredOrder;
                         join = payload;
                     }
@@ -99,10 +101,17 @@ internal sealed partial class PartyChatClient
                     }
                     connection?.Abort();
                     _log.LogWarning("Chat connection retry: " + ex.GetType().Name + ": " + ex.Message);
-                    var seconds = Math.Min(_options.RetryDelay.TotalSeconds * Math.Pow(2, Math.Min(attempt++, 4)),
-                        _options.MaxRetryDelay.TotalSeconds);
-                    delay = TimeSpan.FromSeconds(seconds);
-                    if (ex is RetryPartyException retry && retry.Delay is { } minimum && minimum > delay) delay = minimum;
+                    if (ex is RetryPartyException { Immediate: true })
+                    {
+                        delay = TimeSpan.Zero;
+                    }
+                    else
+                    {
+                        var seconds = Math.Min(_options.RetryDelay.TotalSeconds * Math.Pow(2, Math.Min(attempt++, 4)),
+                            _options.MaxRetryDelay.TotalSeconds);
+                        delay = TimeSpan.FromSeconds(seconds);
+                        if (ex is RetryPartyException retry && retry.Delay is { } minimum && minimum > delay) delay = minimum;
+                    }
                 }
                 finally
                 {
@@ -111,16 +120,35 @@ internal sealed partial class PartyChatClient
                 }
                 // Release the failed socket and linked token source before a
                 // potentially long server-directed cooldown.
-                await Task.Delay(delay, session.Token).ConfigureAwait(false);
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay, session.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { }
         finally { session.Dispose(); }
     }
 
-    private async Task EnsureCharacterNamesAsync(PartySession session)
+    private void TriggerCharacterRefresh(PartySession session)
     {
-        lock (_gate) { if (_characterNames.Count > 0) return; }
+        _ = Task.Run(async () =>
+        {
+            try { await RefreshCharacterNamesAsync(session).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { }
+            catch (Exception ex) { _log.LogDebug("Character name refresh failed: " + ex.Message); }
+        });
+    }
+
+    private async Task RefreshCharacterNamesAsync(PartySession session)
+    {
+        DateTime previousRefreshAt;
+        lock (_gate)
+        {
+            if (!NeedsCharacterRefreshLocked(session)) return;
+            previousRefreshAt = _lastCharacterNamesRefreshAt;
+            _characterNamesRefreshInFlight = true;
+            _lastCharacterNamesRefreshAt = DateTime.UtcNow;
+        }
+        var completedAttempt = false;
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
@@ -128,6 +156,7 @@ internal sealed partial class PartyChatClient
             using var request = new HttpRequestMessage(HttpMethod.Get, _options.CharactersUri);
             request.Headers.TryAddWithoutValidation("X-Astral-Party-Client", "windows-plugin");
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            completedAttempt = true;
             if (!response.IsSuccessStatusCode) return;
             var bytes = await RemotePayload.ReadBytesAsync(response.Content, RemotePayload.MaxCharactersBytes, deadline.Token).ConfigureAwait(false);
             using var document = JsonDocument.Parse(bytes);
@@ -135,16 +164,46 @@ internal sealed partial class PartyChatClient
             lock (_gate)
             {
                 if (!IsCurrentSessionLocked(session)) return;
+                var namesChanged = false;
+                var urlsChanged = false;
                 foreach (var item in document.RootElement.EnumerateArray())
                 {
-                    var id = PartyProtocol.NormalizeCharacter(GetString(item, "id"));
+                    var id = GetString(item, "id").Trim();
+                    if (!PartyProtocol.IsPlayableCharacterId(id)) continue;
                     var name = PartyProtocol.LimitText(GetString(item, "name").Trim(), 64);
-                    if (id != "spectator" && name.Length > 0) _characterNames[id] = name;
+                    if (name.Length > 0 && (!_characterNames.TryGetValue(id, out var existingName)
+                        || !string.Equals(existingName, name, StringComparison.Ordinal)))
+                    {
+                        _characterNames[id] = name;
+                        namesChanged = true;
+                    }
+                    if (PartyProtocol.TryNormalizeCharacterImageUrl(GetString(item, "image"), out var imageUrl)
+                        && (!_characterImageUrls.TryGetValue(id, out var existingUrl)
+                            || !string.Equals(existingUrl, imageUrl, StringComparison.Ordinal)))
+                    {
+                        _characterImageUrls[id] = imageUrl;
+                        urlsChanged = true;
+                    }
                 }
+                _missingCharacterIds.RemoveWhere(id => _characterNames.ContainsKey(id));
+                if (namesChanged) BackfillCharacterNamesLocked();
+                if (urlsChanged) _characterImageUrlsRevision++;
             }
         }
         catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { throw; }
-        catch (Exception ex) { _log.LogDebug("Character name lookup failed: " + ex.Message); }
+        catch (Exception ex)
+        {
+            completedAttempt = true;
+            _log.LogDebug("Character name lookup failed: " + ex.Message);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _characterNamesRefreshInFlight = false;
+                if (!completedAttempt) _lastCharacterNamesRefreshAt = previousRefreshAt;
+            }
+        }
     }
 
     private async Task EnsureRoomAsync(PartySession session)
@@ -224,6 +283,7 @@ internal sealed partial class PartyChatClient
         {
             await Task.Delay(interval, connection.Token).ConfigureAwait(false);
             var now = DateTime.UtcNow;
+            var refreshCharacters = false;
             lock (_gate)
             {
                 if (!IsCurrentConnectionLocked(connection)) return;
@@ -235,7 +295,9 @@ internal sealed partial class PartyChatClient
                     throw new TimeoutException("참가 정보 변경 응답이 지연되었습니다.");
                 foreach (var id in _pendingMessages.Where(entry => entry.Value <= now).Select(entry => entry.Key).ToArray())
                     FailMessageLocked(id, "전송 확인이 지연되었습니다. 다시 보내면 중복될 수 있습니다.");
+                refreshCharacters = NeedsCharacterRefreshLocked(connection.Session);
             }
+            if (refreshCharacters) TriggerCharacterRefresh(connection.Session);
             SchedulePresenceUpdate(connection);
             if (now >= nextHeartbeat)
             {

@@ -30,6 +30,8 @@ internal sealed partial class PartyChatClient : IDisposable
     private readonly PartyChatOptions _options;
     private readonly List<ChatUiMessage> _messages = new();
     private readonly Dictionary<string, string> _characterNames = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _characterImageUrls = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _missingCharacterIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> _pendingMessages = new(StringComparer.Ordinal);
     private PartySession? _session;
     private PartyConnection? _connection;
@@ -40,6 +42,12 @@ internal sealed partial class PartyChatClient : IDisposable
     private int _snapshotRevision = -1;
     private IReadOnlyList<ChatUiMessage> _snapshotMessages = Array.Empty<ChatUiMessage>();
     private PartyUiSnapshot? _snapshot;
+    private int _characterImageUrlsRevision;
+    private int _snapshotCharacterImageUrlsRevision = -1;
+    private IReadOnlyDictionary<string, string> _snapshotCharacterImageUrls =
+        new Dictionary<string, string>(StringComparer.Ordinal);
+    private bool _characterNamesRefreshInFlight;
+    private DateTime _lastCharacterNamesRefreshAt;
     private bool _disposed;
 
     public PartyChatClient(ManualLogSource log, HttpClient? http = null, PartyChatOptions? options = null)
@@ -71,6 +79,7 @@ internal sealed partial class PartyChatClient : IDisposable
         PartySession? oldSession = null;
         PartyConnection? oldConnection = null;
         PartySession? newSession = null;
+        PartySession? refreshSession = null;
         PartyConnection? connection;
         lock (_gate)
         {
@@ -92,14 +101,19 @@ internal sealed partial class PartyChatClient : IDisposable
                 _connection = null;
                 _messages.Clear();
                 _pendingMessages.Clear();
+                _missingCharacterIds.Clear();
                 _revision++;
                 _status = "채팅방 연결 준비 중";
             }
+            NoteObservedCharacterLocked(character);
+            if (newSession == null && _session != null && NeedsCharacterRefreshLocked(_session))
+                refreshSession = _session;
             connection = _connection;
         }
         oldSession?.Cancel();
         oldConnection?.Abort();
         if (newSession != null) _ = RunSessionAsync(newSession);
+        else if (refreshSession != null) TriggerCharacterRefresh(refreshSession);
         if (connection != null) SchedulePresenceUpdate(connection);
     }
 
@@ -118,15 +132,16 @@ internal sealed partial class PartyChatClient : IDisposable
             }
             connection = _connection;
             clientMessageId = Guid.NewGuid().ToString("D");
+            var character = EffectiveCharacterLocked(connection.Session);
             _messages.Add(new ChatUiMessage
             {
                 Id = "local:" + clientMessageId,
                 ClientMessageId = clientMessageId,
                 ParticipantId = connection.ParticipantId,
                 Sender = connection.Session.Nickname,
-                CharacterId = _desiredCharacter,
-                CharacterName = ResolveCharacterNameLocked(_desiredCharacter),
-                Order = _desiredOrder,
+                CharacterId = character,
+                CharacterName = ResolveCharacterNameLocked(character),
+                Order = character == "spectator" ? string.Empty : _desiredOrder,
                 Text = trimmed
             });
             _pendingMessages[clientMessageId] = DateTime.UtcNow + _options.MessageTimeout;
@@ -152,6 +167,26 @@ internal sealed partial class PartyChatClient : IDisposable
         }
     }
 
+    public bool TryGetCharacterImageUrls(ref int revision, out IReadOnlyDictionary<string, string> urls)
+    {
+        lock (_gate)
+        {
+            if (revision == _characterImageUrlsRevision)
+            {
+                urls = _snapshotCharacterImageUrls;
+                return false;
+            }
+            if (_snapshotCharacterImageUrlsRevision != _characterImageUrlsRevision)
+            {
+                _snapshotCharacterImageUrls = new Dictionary<string, string>(_characterImageUrls, StringComparer.Ordinal);
+                _snapshotCharacterImageUrlsRevision = _characterImageUrlsRevision;
+            }
+            revision = _characterImageUrlsRevision;
+            urls = _snapshotCharacterImageUrls;
+            return true;
+        }
+    }
+
     private bool StopSession(string status, bool disposing = false)
     {
         PartySession? session;
@@ -168,6 +203,7 @@ internal sealed partial class PartyChatClient : IDisposable
             {
                 _messages.Clear();
                 _pendingMessages.Clear();
+                _missingCharacterIds.Clear();
                 _revision++;
             }
             _status = status;
@@ -199,12 +235,56 @@ internal sealed partial class PartyChatClient : IDisposable
         var retained = new HashSet<string>(_messages.Select(message => message.ClientMessageId), StringComparer.Ordinal);
         foreach (var id in _pendingMessages.Keys.Where(id => !retained.Contains(id)).ToArray()) _pendingMessages.Remove(id);
     }
+    private string EffectiveCharacterLocked(PartySession session) =>
+        PartyProtocol.IsPlayableCharacterId(_desiredCharacter)
+        && session.RejectedCharacters.Contains(_desiredCharacter)
+            ? "unselected"
+            : _desiredCharacter;
+
+    private void NoteObservedCharacterLocked(string character)
+    {
+        if (PartyProtocol.IsPlayableCharacterId(character)
+            && !_characterNames.ContainsKey(character)
+            && _missingCharacterIds.Count < 64)
+            _missingCharacterIds.Add(character);
+    }
+
+    private bool NeedsCharacterRefreshLocked(PartySession session)
+    {
+        if (!IsCurrentSessionLocked(session) || _characterNamesRefreshInFlight) return false;
+        if (_characterNames.Count > 0 && _missingCharacterIds.Count == 0) return false;
+        return _lastCharacterNamesRefreshAt == default
+            || DateTime.UtcNow - _lastCharacterNamesRefreshAt >= _options.CharacterNamesRefreshCooldown;
+    }
+
     private string ResolveCharacterNameLocked(string character)
     {
         var normalized = PartyProtocol.NormalizeCharacter(character);
-        if (normalized == "spectator") return "관전";
-        if (normalized == "unselected") return "미선택";
-        return _characterNames.TryGetValue(normalized, out var name) ? name : normalized;
+        if (!PartyProtocol.IsPlayableCharacterId(normalized))
+            return PartyProtocol.FormatFallbackCharacterName(normalized);
+        return _characterNames.TryGetValue(normalized, out var name)
+            ? name
+            : PartyProtocol.FormatFallbackCharacterName(normalized);
+    }
+
+    private void BackfillCharacterNamesLocked()
+    {
+        var changed = false;
+        for (var index = 0; index < _messages.Count; index++)
+        {
+            var message = _messages[index];
+            if (message.IsSystem || !PartyProtocol.IsPlayableCharacterId(message.CharacterId)) continue;
+            var resolved = ResolveCharacterNameLocked(message.CharacterId);
+            if (string.Equals(resolved, message.CharacterName, StringComparison.Ordinal)) continue;
+            _messages[index] = new ChatUiMessage
+            {
+                Id = message.Id, ClientMessageId = message.ClientMessageId, ParticipantId = message.ParticipantId,
+                Sender = message.Sender, CharacterId = message.CharacterId,
+                CharacterName = resolved, Order = message.Order, Text = message.Text
+            };
+            changed = true;
+        }
+        if (changed) _revision++;
     }
     private static string GetString(JsonElement element, string propertyName) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(propertyName, out var value)
@@ -235,6 +315,7 @@ internal sealed partial class PartyChatClient : IDisposable
         public string RoomId { get; }
         public string Nickname { get; }
         public bool RoomEnsured { get; set; }
+        public HashSet<string> RejectedCharacters { get; } = new(StringComparer.Ordinal);
         public CancellationToken Token { get; }
         public void Cancel() { try { _cancellation.Cancel(); } catch (ObjectDisposedException) { } }
         public void Dispose() => _cancellation.Dispose();
@@ -254,6 +335,7 @@ internal sealed partial class PartyChatClient : IDisposable
         public CancellationToken Token { get; }
         public SemaphoreSlim SendLock { get; } = new(1, 1);
         public bool Joined { get; set; }
+        public string JoinCharacter { get; set; } = "spectator";
         public string ParticipantId { get; set; } = string.Empty;
         public string ServerCharacter { get; set; } = "spectator";
         public string ServerOrder { get; set; } = string.Empty;
@@ -282,7 +364,12 @@ internal sealed partial class PartyChatClient : IDisposable
     }
     private sealed class RetryPartyException : Exception
     {
-        public RetryPartyException(string message, TimeSpan? delay = null) : base(message) => Delay = delay;
+        public RetryPartyException(string message, TimeSpan? delay = null, bool immediate = false) : base(message)
+        {
+            Delay = delay;
+            Immediate = immediate;
+        }
         public TimeSpan? Delay { get; }
+        public bool Immediate { get; }
     }
 }

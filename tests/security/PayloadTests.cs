@@ -116,10 +116,23 @@ var tests = new List<(string Name, Func<Task> Run)>
         f.Start(); await Task.Delay(150);
         Check.True(f.Handler.RoomRequests == 1 && f.Sockets.Count == 0, "Permanent HTTP error retried after size rejection.");
     }),
-    ("character cache accepts only known ids and caps Unicode names", async () =>
+    ("character cache accepts valid playable numeric ids, validates image URLs, and caps Unicode names", async () =>
     {
         var longName = string.Concat(Enumerable.Repeat("😀", 100));
-        var json = JsonSerializer.Serialize(new[] { new { id = "101", name = longName }, new { id = "999", name = "unknown" } });
+        var json = JsonSerializer.Serialize(new object[]
+        {
+            new { id = "101", name = longName, image = "https://file.maynutlab.com/character/UT_Item_Hero_101.png" },
+            new { id = "307", name = "코코아", image = "https://file.maynutlab.com/character/UT_Item_Hero_307.png" },
+            new { id = "999", name = "미래 캐릭터", image = "https://evil.example/character/UT_Item_Hero_999.png" },
+            new { id = "0", name = "zero", image = "https://file.maynutlab.com/character/UT_Item_Hero_0.png" },
+            new { id = "0101", name = "leading zero", image = "https://file.maynutlab.com/character/UT_Item_Hero_0101.png" },
+            new { id = "-1", name = "negative", image = "https://file.maynutlab.com/character/UT_Item_Hero_-1.png" },
+            new { id = "../307", name = "traversal", image = "https://file.maynutlab.com/character/UT_Item_Hero_307.png" },
+            new { id = "invalid", name = "non-numeric", image = "https://file.maynutlab.com/character/UT_Item_Hero_307.png" },
+            new { id = "1000000", name = "too large", image = "https://file.maynutlab.com/character/UT_Item_Hero_1000000.png" },
+            new { id = "unselected", name = "special", image = "https://file.maynutlab.com/character/UT_Item_Hero_101.png" },
+            new { id = "spectator", name = "special", image = "https://file.maynutlab.com/character/UT_Item_Hero_101.png" }
+        });
         using var handler = new CharacterHandler(() => new StringContent(json));
         var socket = new FakeSocket();
         using var client = CreateClient(handler, socket);
@@ -129,7 +142,15 @@ var tests = new List<(string Name, Func<Task> Run)>
         await Check.Eventually(() => client.GetUiSnapshot().Messages.Count == 1);
         Check.True(PartyProtocol.TextLength(client.GetUiSnapshot().Messages[0].CharacterName) == 64, "Character name was unbounded.");
         var cache = (Dictionary<string, string>)typeof(PartyChatClient).GetField("_characterNames", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
-        Check.True(cache.Count == 1 && !cache.ContainsKey("999"), "Unknown character entered cache.");
+        Check.True(cache.Count == 3 && cache.ContainsKey("101") && cache["307"] == "코코아" && cache["999"] == "미래 캐릭터",
+            "Valid playable numeric IDs were not cached.");
+        var urlRevision = -1;
+        Check.True(client.TryGetCharacterImageUrls(ref urlRevision, out var imageUrls)
+            && imageUrls.Count == 2
+            && imageUrls["101"] == "https://file.maynutlab.com/character/UT_Item_Hero_101.png"
+            && imageUrls["307"] == "https://file.maynutlab.com/character/UT_Item_Hero_307.png"
+            && !imageUrls.ContainsKey("999"),
+            "Untrusted image URL entered character image cache.");
     }),
     ("excessive character array entries are discarded", async () =>
     {

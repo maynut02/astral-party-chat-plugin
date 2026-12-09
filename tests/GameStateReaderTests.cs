@@ -186,16 +186,16 @@ internal static class GameStateReaderTests
     {
         var game = new FakeGameData { Mode = 2 };
         var reader = new GameStateReader(game);
-        foreach (var heroId in new[] { -1, 999 })
+        foreach (var heroId in new[] { -1, 1_000_000 })
         {
             game.SetSelectionHero(9001, heroId);
             Pending(reader.Read(), "An unsupported selection was replaced with the old battle hero.");
         }
-        game.SetSelectionHero(9001, 105);
-        Ready(reader.Read(), "123456", "in-game nickname", "105", "P1");
-        // Newest playable hero (Souri); the allow-list must follow the game's roster.
-        game.SetSelectionHero(9001, 130);
-        Ready(reader.Read(), "123456", "in-game nickname", "130", "P1");
+        foreach (var heroId in new[] { 105, 130, 307, 308, 309, 999, 999_999 })
+        {
+            game.SetSelectionHero(9001, heroId);
+            Ready(reader.Read(), "123456", "in-game nickname", heroId.ToString(), "P1");
+        }
     }
 
     private static void Watcher()
@@ -256,8 +256,16 @@ internal static class GameStateReaderTests
             Pending(reader.Read(), "An unsupported slot was silently clamped.");
         }
         game.SetSlot(game.Self, 0);
-        game.SetHero(game.Self, 999);
-        Pending(reader.Read(), "An unsupported game character was turned into a spectator.");
+        foreach (var heroId in new[] { -1, 1_000_000 })
+        {
+            game.SetHero(game.Self, heroId);
+            Pending(reader.Read(), "An invalid battle hero ID was accepted or turned into a spectator.");
+        }
+        foreach (var heroId in new[] { 307, 308, 309, 999 })
+        {
+            game.SetHero(game.Self, heroId);
+            Ready(reader.Read(), "123456", "in-game nickname", heroId.ToString(), "P1");
+        }
     }
 
     private static void EmptyRuntimeData()

@@ -13,6 +13,7 @@ internal sealed partial class PartyChatClient
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         var updatePresence = false;
+        var refreshCharacters = false;
         lock (_gate)
         {
             // Check and apply atomically: cancellation can race any incoming frame.
@@ -58,15 +59,18 @@ internal sealed partial class PartyChatClient
                     }
                     break;
                 case "ERROR":
-                    HandleServerErrorLocked(root, connection);
+                    if (HandleServerErrorLocked(root, connection))
+                        updatePresence = true;
                     break;
                 case "PONG": break;
             }
+            refreshCharacters = NeedsCharacterRefreshLocked(connection.Session);
         }
+        if (refreshCharacters) TriggerCharacterRefresh(connection.Session);
         if (updatePresence) SchedulePresenceUpdate(connection);
     }
 
-    private void HandleServerErrorLocked(JsonElement root, PartyConnection connection)
+    private bool HandleServerErrorLocked(JsonElement root, PartyConnection connection)
     {
         var message = GetString(root, "message");
         if (message.Length == 0) message = "알 수 없는 오류";
@@ -74,6 +78,14 @@ internal sealed partial class PartyChatClient
         _status = "오류: " + message;
         if (!connection.Joined)
         {
+            if (code == "INVALID_CHARACTER"
+                && PartyProtocol.IsPlayableCharacterId(connection.JoinCharacter)
+                && connection.Session.RejectedCharacters.Count < 64
+                && connection.Session.RejectedCharacters.Add(connection.JoinCharacter))
+            {
+                _log.LogWarning("Server rejected character " + connection.JoinCharacter + " during JOIN; falling back to unselected.");
+                throw new RetryPartyException("서버가 캐릭터 정보를 지원하지 않아 미선택으로 다시 연결합니다.", immediate: true);
+            }
             if (code == "ROOM_NOT_FOUND") connection.Session.RoomEnsured = false;
             if (code is "STORAGE_UNAVAILABLE" or "ROOM_NOT_FOUND" or "NICKNAME_TAKEN" or "CONNECTION_CLOSED" or "JOIN_RATE_LIMITED")
                 throw new RetryPartyException(code == "NICKNAME_TAKEN"
@@ -91,15 +103,29 @@ internal sealed partial class PartyChatClient
             connection.Session.RoomEnsured = false;
             throw new RetryPartyException(message);
         }
-        if (clientMessageId.Length > 0) return;
+        if (clientMessageId.Length > 0) return false;
         if (connection.PendingPresence is { } pending)
         {
             connection.PendingPresence = null;
+            if (code == "INVALID_CHARACTER"
+                && pending.Type == "SET_CHARACTER"
+                && PartyProtocol.IsPlayableCharacterId(pending.Value)
+                && connection.Session.RejectedCharacters.Count < 64
+                && connection.Session.RejectedCharacters.Add(pending.Value))
+            {
+                _log.LogWarning("Server rejected character " + pending.Value + " during SET_CHARACTER; falling back to unselected.");
+                connection.BlockedPresence = PresenceKey(pending.Type, pending.Value);
+                connection.PresenceRetryAt = default;
+                if (connection.ServerCharacter == "unselected")
+                    _status = "연결됨";
+                return true;
+            }
             connection.PresenceRetryAt = DateTime.UtcNow + _options.PresenceRetryDelay;
             // Invalid inputs wait for a different detected state instead of retrying every frame.
             if (code is "INVALID_CHARACTER" or "INVALID_ORDER" or "SPECTATOR_ORDER_DISABLED")
                 connection.BlockedPresence = PresenceKey(pending.Type, pending.Value);
         }
+        return false;
     }
 
     private void ApplyChatMessageLocked(JsonElement element)
@@ -182,6 +208,7 @@ internal sealed partial class PartyChatClient
         if (id.Length == 0 || text.Length == 0) return null;
         var participant = element.TryGetProperty("participant", out var value) ? value : default;
         var character = PartyProtocol.NormalizeCharacter(GetString(participant, "characterId"));
+        NoteObservedCharacterLocked(character);
         var sender = GetString(participant, "nickname");
         return new ChatUiMessage
         {

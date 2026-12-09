@@ -15,12 +15,13 @@ internal sealed class Fixture : IDisposable
     public TimeSpan ConnectDelay;
     public readonly PartyChatClient Client;
     public Fixture(TimeSpan? presenceTimeout = null, TimeSpan? messageTimeout = null, TimeSpan? joinTimeout = null,
-        TimeSpan? rateLimitRetryDelay = null)
+        TimeSpan? rateLimitRetryDelay = null, TimeSpan? characterNamesRefreshCooldown = null)
     {
         Client = new PartyChatClient(new ManualLogSource(), new HttpClient(Handler), new PartyChatOptions
         {
             RetryDelay = TimeSpan.FromMilliseconds(30), MaxRetryDelay = TimeSpan.FromMilliseconds(60),
             RateLimitRetryDelay = rateLimitRetryDelay ?? TimeSpan.FromMilliseconds(150),
+            CharacterNamesRefreshCooldown = characterNamesRefreshCooldown ?? TimeSpan.FromMinutes(5),
             PresenceRetryDelay = TimeSpan.FromMilliseconds(50),
             PresenceTimeout = presenceTimeout ?? TimeSpan.FromSeconds(2),
             MessageTimeout = messageTimeout ?? TimeSpan.FromSeconds(2),
@@ -48,15 +49,22 @@ internal sealed class Fixture : IDisposable
 internal sealed class FakeHttp : HttpMessageHandler
 {
     public int RoomRequests;
+    public int CharacterRequests;
     public readonly ConcurrentQueue<JsonElement> RoomBodies = new();
     public Func<int, CancellationToken, Task<HttpResponseMessage>>? Respond;
+    public Func<int, CancellationToken, Task<HttpResponseMessage>>? RespondCharacters;
     public static HttpResponseMessage Response(HttpStatusCode code, string body = "{}") =>
         new(code) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (request.Method == HttpMethod.Get)
-            return Response(HttpStatusCode.OK, "[{\"id\":\"101\",\"name\":\"test hero\"}]");
+        {
+            var characterCount = Interlocked.Increment(ref CharacterRequests);
+            return RespondCharacters != null
+                ? await RespondCharacters(characterCount, token)
+                : Response(HttpStatusCode.OK, "[{\"id\":\"101\",\"name\":\"test hero\"}]");
+        }
         using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
         RoomBodies.Enqueue(body.RootElement.Clone());
         var count = Interlocked.Increment(ref RoomRequests);

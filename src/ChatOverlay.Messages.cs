@@ -338,7 +338,7 @@ internal static partial class ChatOverlay
     }
 
     private static bool HasCharacterPortrait(string? characterId) =>
-        PartyProtocol.NormalizeCharacter(characterId) is not ("spectator" or "unselected");
+        PartyProtocol.IsPlayableCharacterId(PartyProtocol.NormalizeCharacter(characterId));
 
     private static void SetRenderedPortrait(RenderedChatRow row, Texture texture)
     {
@@ -492,9 +492,10 @@ internal static partial class ChatOverlay
     {
         var normalizedOrder = (order ?? string.Empty).Trim().ToUpperInvariant();
         var normalizedCharacter = PartyProtocol.NormalizeCharacter(characterId);
-        var name = normalizedCharacter == "unselected" ? "미선택"
-            : normalizedCharacter == "spectator" || string.IsNullOrWhiteSpace(characterName)
-                ? "관전" : characterName.Trim();
+        var name = !PartyProtocol.IsPlayableCharacterId(normalizedCharacter)
+            || string.IsNullOrWhiteSpace(characterName)
+            ? PartyProtocol.FormatFallbackCharacterName(normalizedCharacter)
+            : characterName.Trim();
 
         return normalizedOrder is "P1" or "P2" or "P3" or "P4"
             ? normalizedOrder + " · " + name

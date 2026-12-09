@@ -15,8 +15,9 @@ internal sealed partial class PartyChatClient
         {
             var id = GetString(participant, "id");
             if (id.Length == 0) continue;
-            states[id] = (PartyProtocol.NormalizeCharacter(GetString(participant, "characterId")),
-                PartyProtocol.NormalizeOrder(GetString(participant, "order")));
+            var character = PartyProtocol.NormalizeCharacter(GetString(participant, "characterId"));
+            NoteObservedCharacterLocked(character);
+            states[id] = (character, PartyProtocol.NormalizeOrder(GetString(participant, "order")));
         }
         if (states.TryGetValue(connection.ParticipantId, out var self))
         {
@@ -60,8 +61,9 @@ internal sealed partial class PartyChatClient
                 || connection.PendingPresence != null || DateTime.UtcNow < connection.PresenceRetryAt) return;
             string type;
             string value;
-            if (_desiredCharacter != connection.ServerCharacter) { type = "SET_CHARACTER"; value = _desiredCharacter; }
-            else if (_desiredCharacter != "spectator" && _desiredOrder.Length > 0 && _desiredOrder != connection.ServerOrder)
+            var desiredCharacter = EffectiveCharacterLocked(connection.Session);
+            if (desiredCharacter != connection.ServerCharacter) { type = "SET_CHARACTER"; value = desiredCharacter; }
+            else if (desiredCharacter != "spectator" && _desiredOrder.Length > 0 && _desiredOrder != connection.ServerOrder)
             { type = "SET_ORDER"; value = _desiredOrder; }
             else return;
             if (connection.BlockedPresence == PresenceKey(type, value)) return;

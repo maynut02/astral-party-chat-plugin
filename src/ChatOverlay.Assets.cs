@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Threading;
@@ -14,6 +15,13 @@ namespace AstralPartyChatPlugin;
 internal static partial class ChatOverlay
 {
     private const string PreferredChatFontName = "Afacad-Regular";
+    private static readonly TimeSpan TransientPortraitRetryDelay = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan[] NotFoundPortraitBackoffDelays =
+    {
+        TimeSpan.FromSeconds(60),
+        TimeSpan.FromMinutes(5),
+        TimeSpan.FromMinutes(15)
+    };
     private static readonly object CharacterImageSync = new();
     private static readonly Dictionary<string, Texture2D> CharacterImageTextures =
         new(StringComparer.Ordinal);
@@ -21,8 +29,12 @@ internal static partial class ChatOverlay
         new(StringComparer.Ordinal);
     private static readonly Dictionary<string, DateTime> CharacterImageRetryAfter =
         new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, int> CharacterImageNotFoundAttempts =
+        new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string> CharacterImageUrls =
+        new(StringComparer.Ordinal);
     private static readonly Queue<CharacterImagePayload> CharacterImageReady = new();
-    private static readonly HttpClient CharacterImageHttp = CreateCharacterImageHttp();
+    private static HttpClient CharacterImageHttp = CreateCharacterImageHttp();
     private static readonly List<UnityEngine.Object> OwnedUnityResources = new();
     private static readonly MethodInfo? FindAllFontsMethod = FindResourcesFontMethod();
 
@@ -36,12 +48,10 @@ internal static partial class ChatOverlay
     private static float _nextFontSearchAt;
     private static bool _fontWasFound;
 
-    private static HttpClient CreateCharacterImageHttp()
+    private static HttpClient CreateCharacterImageHttp(HttpMessageHandler? handler = null)
     {
-        var client = new HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(12)
-        };
+        var client = handler == null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
+        client.Timeout = TimeSpan.FromSeconds(12);
         client.DefaultRequestHeaders.TryAddWithoutValidation(
             "User-Agent",
             "AstralPartyChatPlugin/" + AstralPartyChatPlugin.PluginVersion);
@@ -52,6 +62,51 @@ internal static partial class ChatOverlay
             "Accept",
             "image/png,image/*;q=0.8,*/*;q=0.5");
         return client;
+    }
+
+    public static void SetCharacterImageUrls(IReadOnlyDictionary<string, string>? urls)
+    {
+        lock (CharacterImageSync)
+        {
+            var previous = new Dictionary<string, string>(CharacterImageUrls, StringComparer.Ordinal);
+            CharacterImageUrls.Clear();
+            if (urls == null)
+                return;
+
+            foreach (var pair in urls)
+            {
+                var id = pair.Key?.Trim() ?? string.Empty;
+                if (!PartyProtocol.IsPlayableCharacterId(id))
+                    continue;
+                if (!PartyProtocol.TryNormalizeCharacterImageUrl(pair.Value, out var normalizedUrl))
+                    continue;
+
+                CharacterImageUrls[id] = normalizedUrl;
+                var previousUrl = previous.TryGetValue(id, out var existing)
+                    ? existing
+                    : PartyProtocol.GetCharacterImageUrl(id);
+                if (!string.Equals(previousUrl, normalizedUrl, StringComparison.Ordinal))
+                {
+                    CharacterImageRetryAfter.Remove(id);
+                    CharacterImageNotFoundAttempts.Remove(id);
+                }
+            }
+        }
+    }
+
+    private static string ResolveCharacterImageUrl(string characterId)
+    {
+        var normalized = PartyProtocol.NormalizeCharacter(characterId);
+        if (!PartyProtocol.IsPlayableCharacterId(normalized))
+            return string.Empty;
+
+        lock (CharacterImageSync)
+        {
+            if (CharacterImageUrls.TryGetValue(normalized, out var configuredUrl)
+                && configuredUrl.Length > 0)
+                return configuredUrl;
+        }
+        return PartyProtocol.GetCharacterImageUrl(normalized);
     }
 
     private static void EnsureAssetsRunning()
@@ -81,6 +136,8 @@ internal static partial class ChatOverlay
             _characterImageLifetime = null;
             CharacterImageRequested.Clear();
             CharacterImageRetryAfter.Clear();
+            CharacterImageNotFoundAttempts.Clear();
+            CharacterImageUrls.Clear();
             CharacterImageReady.Clear();
             CharacterImageTextures.Clear();
         }
@@ -187,12 +244,19 @@ internal static partial class ChatOverlay
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(12));
-            var url =
-                "https://file.maynutlab.com/character/UT_Item_Hero_"
-                + characterId
-                + ".png";
+            var url = ResolveCharacterImageUrl(characterId);
+            if (url.Length == 0)
+            {
+                MarkCharacterImageFailure(characterId, generation, notFound: true);
+                return;
+            }
             using var response = await CharacterImageHttp.GetAsync(
                 url, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                MarkCharacterImageFailure(characterId, generation, notFound: true);
+                return;
+            }
             response.EnsureSuccessStatusCode();
             var bytes = await RemotePayload.ReadBytesAsync(
                 response.Content, RemotePayload.MaxPortraitBytes, deadline.Token).ConfigureAwait(false);
@@ -216,7 +280,18 @@ internal static partial class ChatOverlay
         }
     }
 
-    private static void MarkCharacterImageFailure(string characterId, long generation)
+    private static TimeSpan GetPortraitFailureDelayLocked(string characterId, bool notFound)
+    {
+        if (!notFound)
+            return TransientPortraitRetryDelay;
+
+        CharacterImageNotFoundAttempts.TryGetValue(characterId, out var attempts);
+        CharacterImageNotFoundAttempts[characterId] = attempts + 1;
+        var index = Math.Min(attempts, NotFoundPortraitBackoffDelays.Length - 1);
+        return NotFoundPortraitBackoffDelays[index];
+    }
+
+    private static void MarkCharacterImageFailure(string characterId, long generation, bool notFound = false)
     {
         lock (CharacterImageSync)
         {
@@ -227,7 +302,8 @@ internal static partial class ChatOverlay
                 && requestedGeneration == generation)
                 CharacterImageRequested.Remove(characterId);
 
-            CharacterImageRetryAfter[characterId] = DateTime.UtcNow.AddSeconds(15);
+            CharacterImageRetryAfter[characterId] =
+                DateTime.UtcNow + GetPortraitFailureDelayLocked(characterId, notFound);
         }
     }
 
@@ -276,6 +352,7 @@ internal static partial class ChatOverlay
                         CharacterImageTextures[item.CharacterId] = texture;
                         CharacterImageRequested.Remove(item.CharacterId);
                         CharacterImageRetryAfter.Remove(item.CharacterId);
+                        CharacterImageNotFoundAttempts.Remove(item.CharacterId);
                         accepted = true;
                     }
                 }
