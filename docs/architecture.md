@@ -15,6 +15,7 @@
 | `src/PartyProtocol.cs`, `ChatModels.cs` | 서버 규약의 입력 제한, 연결 옵션, 게임·UI 데이터 모델 |
 | `src/FairyGui.cs`, `FguiNode.cs` | 게임의 FairyGUI를 IL2CPP 메타데이터로 호출하는 계층과 UI 객체 래퍼 |
 | `src/ChatOverlay.cs`, `.Input.cs`, `.Messages.cs`, `.Scroll.cs`, `.Settings.cs`, `.Assets.cs` | 채팅 UI 구성, 포인터·입력, 메시지 행, 스크롤, 창·표시 설정, 초상화·글꼴 자원 |
+| `src/GameFontLookup.cs` | 한글패치 폰트(`AstralKorean ONE Mobile POP`, 구버전 한글 `Afacad-Regular`) 공용 탐색 |
 | `src/ChatLayout.cs` | Unity와 분리된 창 위치·크기 제한과 설정값 계산 |
 | `src/ChatInputSubmitState.cs` | IME 조합 확정과 Enter 제출 상태 |
 | `src/RemotePayload.cs` | 외부 응답 크기와 PNG 크기 제한 |
@@ -125,7 +126,7 @@ FairyGUI의 한 줄 입력칸은 Enter를 처리하면서 포커스를 해제하
 
 상태는 `(메시지, 심각도, 재시작 필요)`와 revision으로 UI에 전달합니다. 메시지가 없으면 `UpdateNotice.Tick`은 네이티브 호출 없이 끝나고 UI를 만들지 않습니다. 안내가 필요한 경우는 설치 완료, 검증 이후 단계의 실패, 자동 업데이트가 꺼진 상태의 새 버전, BepInEx 버전 부족, 재시작 실패뿐입니다. 최신 버전이거나 매니페스트를 받지 못하거나 서명이 맞지 않으면 로그만 남깁니다.
 
-안내 패널은 GRoot의 왼쪽 위(여백 32)에 sortingOrder 905000으로 둡니다. 채팅창(900000)보다 위이므로 옮긴 채팅창에 가려지지 않습니다. 게임 글꼴이 준비되기 전인 로그인 화면에도 나타날 수 있어 Windows 글꼴로 전용 FairyGUI 글꼴 별칭을 등록합니다. 게임은 로그인 뒤 게임을 시작할 때 `FontManager.Clear()`로 등록된 글꼴을 모두 해제하므로, 글꼴 표(`FontManager.sFontFactory`)의 버전이 바뀌면 `FontManager.GetFont`로 별칭이 아직 등록한 글꼴을 가리키는지 확인하고, 사라졌을 때만 글꼴을 다시 등록해 패널을 새로 만듭니다. 채팅창이나 다른 플러그인(`astral-party-korean-plugin`의 상태 패널)의 글꼴 등록도 같은 표를 쓰므로, 버전 변화만으로 다시 만들면 두 패널이 서로의 등록에 끝없이 반응합니다. 패널을 닫거나 새로 만들 때는 먼저 숨기고 다음 프레임에 Dispose합니다. FairyGUI가 그 프레임의 히트 대상을 보관하고 게임 코드가 이를 읽기 때문입니다. 닫은 안내는 같은 revision 동안 다시 열지 않습니다.
+안내 패널은 GRoot의 왼쪽 위(여백 32)에 sortingOrder 905000으로 둡니다. 채팅창(900000)보다 위이므로 옮긴 채팅창에 가려지지 않습니다. 게임 글꼴이 준비되기 전인 로그인 화면에도 나타날 수 있어 초기에는 Windows 글꼴로 전용 FairyGUI 글꼴 별칭을 등록하고, 한글패치 플러그인 v3.x의 `AstralKorean ONE Mobile POP`(또는 구버전 v2.x 한글 `Afacad-Regular`) 폰트가 로드되면 자동으로 해당 폰트로 한 번 전환해 다시 그립니다(채팅창도 동일하게 `GameFontLookup`으로 우선 탐색하며 영문 전용 원본 `Afacad-Regular`는 선택하지 않습니다). 게임은 로그인 뒤 게임을 시작할 때 `FontManager.Clear()`로 등록된 글꼴을 모두 해제하므로, 글꼴 표(`FontManager.sFontFactory`)의 버전이 바뀌면 `FontManager.GetFont`로 별칭이 아직 등록한 글꼴을 가리키는지 확인하고, 사라졌을 때만 글꼴을 다시 등록해 패널을 새로 만듭니다. 채팅창이나 다른 플러그인(`astral-party-korean-plugin`의 상태 패널)의 글꼴 등록도 같은 표를 쓰므로, 버전 변화만으로 다시 만들면 두 패널이 서로의 등록에 끝없이 반응합니다. 패널을 닫거나 새로 만들 때는 먼저 숨기고 다음 프레임에 Dispose합니다. FairyGUI가 그 프레임의 히트 대상을 보관하고 게임 코드가 이를 읽기 때문입니다. 닫은 안내는 같은 revision 동안 다시 열지 않습니다.
 
 패널을 만들거나 처리하다 예외가 나면 만든 UI를 정리하고 5초 뒤 다시 시도합니다. 세 번 실패하면 이번 실행에서는 안내를 표시하지 않습니다. 설치된 업데이트는 영향을 받지 않고 다음 게임 시작 때 적용됩니다.
 

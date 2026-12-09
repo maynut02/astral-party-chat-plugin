@@ -47,6 +47,8 @@ namespace UnityEngine
     }
     public sealed class Font : Object
     {
+        public bool HasHangul { get; set; } = true;
+        public bool HasCharacter(char c) => HasHangul || c < '\uAC00';
         public static Font CreateDynamicFontFromOSFont(string name, int size) => new() { name = name };
     }
     public static class Resources
@@ -55,7 +57,11 @@ namespace UnityEngine
         public static T[] FindObjectsOfTypeAll<T>() => AvailableFonts.OfType<T>().ToArray();
         public static T GetBuiltinResource<T>(string name) where T : Object, new() => new() { name = name };
     }
-    public static class Time { public static float realtimeSinceStartup { get; set; } }
+    public static class Time
+    {
+        public static float realtimeSinceStartup { get; set; }
+        public static float unscaledTime { get; set; }
+    }
     public static class ImageConversion
     {
         public static bool DecodeSucceeds { get; set; } = true;

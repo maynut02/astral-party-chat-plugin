@@ -1,10 +1,8 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -14,7 +12,7 @@ namespace AstralPartyChatPlugin;
 
 internal static partial class ChatOverlay
 {
-    private const string PreferredChatFontName = "Afacad-Regular";
+    private const string PreferredChatFontName = GameFontLookup.KoreanPluginFontName;
     private static readonly TimeSpan TransientPortraitRetryDelay = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan[] NotFoundPortraitBackoffDelays =
     {
@@ -36,12 +34,12 @@ internal static partial class ChatOverlay
     private static readonly Queue<CharacterImagePayload> CharacterImageReady = new();
     private static HttpClient CharacterImageHttp = CreateCharacterImageHttp();
     private static readonly List<UnityEngine.Object> OwnedUnityResources = new();
-    private static readonly MethodInfo? FindAllFontsMethod = FindResourcesFontMethod();
 
     private static CancellationTokenSource? _characterImageLifetime;
     private static long _characterImageGeneration;
     private static bool _assetsShutdown = true;
     private static Font? _gameKoreanFont;
+    private static bool _gameKoreanFontIsPrimary;
     private static Font? _appliedChatFont;
     private static Font? _font;
     private static Texture2D? _chatIconTexture;
@@ -163,6 +161,7 @@ internal static partial class ChatOverlay
         OwnedUnityResources.Clear();
 
         _gameKoreanFont = null;
+        _gameKoreanFontIsPrimary = false;
         _appliedChatFont = null;
         _font = null;
         _chatIconTexture = null;
@@ -393,27 +392,9 @@ internal static partial class ChatOverlay
         }
     }
 
-    private static MethodInfo? FindResourcesFontMethod()
-    {
-        try
-        {
-            return typeof(Resources)
-                .GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .FirstOrDefault(candidate =>
-                    string.Equals(candidate.Name, "FindObjectsOfTypeAll", StringComparison.Ordinal)
-                    && candidate.IsGenericMethodDefinition
-                    && candidate.GetParameters().Length == 0)
-                ?.MakeGenericMethod(typeof(Font));
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     /// <summary>
-    /// FairyGUI font alias for all chat text. It maps to the game's regular
-    /// font once loaded, and to the Windows Korean font until then.
+    /// FairyGUI font alias for all chat text. It maps to the Korean patch font
+    /// once loaded, and to the Windows Korean font until then.
     /// </summary>
     private const string ChatFontName = "AstralPartyChat";
 
@@ -443,48 +424,32 @@ internal static partial class ChatOverlay
 
     private static Font? FindGameKoreanFont()
     {
-        if (_gameKoreanFont != null)
+        if (_gameKoreanFont != null && _gameKoreanFontIsPrimary)
             return _gameKoreanFont;
 
         var now = Time.realtimeSinceStartup;
         if (now < _nextFontSearchAt)
-            return null;
+            return _gameKoreanFont;
 
         _nextFontSearchAt = now + 5f;
-        if (FindAllFontsMethod == null)
-            return null;
-
-        try
+        var match = GameFontLookup.FindPreferredKoreanFont(out var isPrimary);
+        if (match != null)
         {
-            var fonts = FindAllFontsMethod.Invoke(null, null) as IEnumerable;
-            if (fonts == null)
-                return null;
-
-            Font? match = null;
-            foreach (var item in fonts)
-            {
-                if (item is Font font
-                    && string.Equals(font.name, PreferredChatFontName, StringComparison.Ordinal))
-                    match = font;
-            }
-
             _gameKoreanFont = match;
-            _fontWasFound = match != null;
-            return match;
+            _gameKoreanFontIsPrimary = isPrimary;
+            _fontWasFound = true;
         }
-        catch
-        {
-            return null;
-        }
+        return _gameKoreanFont;
     }
 
     private static void RefreshGameKoreanFont()
     {
         // A destroyed cached Unity font is the only reason to invalidate a
-        // successful lookup. Missing fonts are retried on a five-second timer.
+        // successful lookup. Missing or legacy fonts are retried on a five-second timer.
         if (_fontWasFound && _gameKoreanFont == null)
         {
             _fontWasFound = false;
+            _gameKoreanFontIsPrimary = false;
             _nextFontSearchAt = 0f;
         }
 

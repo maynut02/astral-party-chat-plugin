@@ -93,7 +93,7 @@ internal sealed class PluginUpdateClient : IDisposable
         _log("Plugin restart failed: " + ex.GetType().Name + ": " + ex.Message);
         Publish(Snapshot() with
         {
-            Message = "다시 시작하지 못했습니다 · 게임을 종료한 뒤 다시 실행해 주세요",
+            Message = "다시 시작하지 못했습니다\n게임을 종료한 뒤 다시 실행해 주세요",
             Severity = UpdateSeverity.Warning
         });
     }
@@ -116,7 +116,7 @@ internal sealed class PluginUpdateClient : IDisposable
             if (!autoUpdate)
             {
                 _log("Plugin update v" + latest + " available; automatic installation disabled");
-                Publish(new PluginUpdateState("새 버전 v" + latest + " 출시 · 자동 업데이트가 꺼져 있어 직접 설치해야 합니다",
+                Publish(new PluginUpdateState("새 버전 v" + latest + " 출시\n자동 업데이트가 꺼져 있어 직접 설치해야 합니다",
                     UpdateSeverity.Warning, false));
                 return;
             }
@@ -125,7 +125,7 @@ internal sealed class PluginUpdateClient : IDisposable
             {
                 _log("Plugin update v" + latest + " requires BepInEx >= " + manifest.MinimumBepInEx.Text + "; running=" + runningBepInEx);
                 Publish(new PluginUpdateState("v" + latest + " 업데이트에는 BepInEx " + manifest.MinimumBepInEx.Text
-                    + " 이상이 필요합니다 · 직접 업데이트해 주세요", UpdateSeverity.Warning, false));
+                    + " 이상이 필요합니다\n직접 업데이트해 주세요", UpdateSeverity.Warning, false));
                 return;
             }
             _log("Downloading plugin update package: " + manifest.PackageUrl);
@@ -133,7 +133,7 @@ internal sealed class PluginUpdateClient : IDisposable
             var dll = manifest.Extract(package);
             token.ThrowIfCancellationRequested();
             install(dll);
-            Publish(new PluginUpdateState("v" + latest + " 설치 완료 · 게임을 다시 시작하면 적용됩니다",
+            Publish(new PluginUpdateState("v" + latest + " 설치 완료\n게임을 다시 시작하면 적용됩니다",
                 UpdateSeverity.Success, true));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -143,7 +143,7 @@ internal sealed class PluginUpdateClient : IDisposable
             // An unreachable or unverifiable manifest (offline, GitHub outage, a release without
             // update files) needs no player action. Only a failure after verification does.
             if (latest != null)
-                Publish(new PluginUpdateState("v" + latest + " 자동 업데이트 실패 · 게임 종료 후 직접 설치해 주세요",
+                Publish(new PluginUpdateState("v" + latest + " 자동 업데이트 실패\n게임 종료 후 직접 설치해 주세요",
                     UpdateSeverity.Warning, false));
         }
     }

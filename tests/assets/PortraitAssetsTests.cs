@@ -50,6 +50,7 @@ internal static partial class ChatOverlay
     private static void ResetTest()
     {
         ShutdownAssets();
+        UpdateNotice.TestReleaseFontAsset();
         PublishedTextures.Clear();
         _chatTexts.Clear();
         RenderRequests.Clear();
@@ -57,6 +58,7 @@ internal static partial class ChatOverlay
         FguiNode.TextureReleases.Clear();
         Resources.AvailableFonts = Array.Empty<Font>();
         Time.realtimeSinceStartup = 0f;
+        Time.unscaledTime = 0f;
         ImageConversion.DecodeSucceeds = true;
         ImageConversion.DecodeCalls = 0;
         ImageConversion.LastDecodedTexture = null;
@@ -311,6 +313,65 @@ internal static partial class ChatOverlay
                 ShutdownAssets();
                 Require(CharacterImageUrls.Count == 0 && CharacterImageNotFoundAttempts.Count == 0,
                     "Shutdown did not clear character image URLs and 404 attempts.");
+            }),
+            ("v3 korean patch font takes priority and english-only Afacad-Regular is rejected", () =>
+            {
+                RefreshChatFont();
+                var englishAfacad = new Font { name = GameFontLookup.LegacyGameFontName, HasHangul = false };
+                Resources.AvailableFonts = new[] { englishAfacad };
+                Time.realtimeSinceStartup = 5f;
+                RefreshGameKoreanFont();
+                Require(FguiNode.FontRegistrations.Count == 1 && _appliedChatFont!.name == "Malgun Gothic",
+                    "English-only Afacad-Regular must not override the Korean fallback font.");
+
+                var koreanV3 = new Font { name = GameFontLookup.KoreanPluginFontName, HasHangul = true };
+                Resources.AvailableFonts = new[] { englishAfacad, koreanV3 };
+                Time.realtimeSinceStartup = 10f;
+                RefreshGameKoreanFont();
+                Require(FguiNode.FontRegistrations.Count == 2 && ReferenceEquals(_appliedChatFont, koreanV3),
+                    "v3 Korean patch font was not preferred over Afacad-Regular.");
+
+                // Legacy v2 Hangul-capable Afacad-Regular still works when v3 font is absent,
+                // and upgrades once the v3 Korean patch font loads later.
+                ResetTest();
+                RefreshChatFont();
+                var legacyV2 = new Font { name = GameFontLookup.LegacyGameFontName, HasHangul = true };
+                Resources.AvailableFonts = new[] { legacyV2 };
+                Time.realtimeSinceStartup = 5f;
+                RefreshGameKoreanFont();
+                Require(FguiNode.FontRegistrations.Count == 2 && ReferenceEquals(_appliedChatFont, legacyV2),
+                    "Legacy v2 Hangul Afacad-Regular was not accepted.");
+
+                Resources.AvailableFonts = new[] { legacyV2, koreanV3 };
+                Time.realtimeSinceStartup = 10f;
+                RefreshGameKoreanFont();
+                Require(FguiNode.FontRegistrations.Count == 3 && ReferenceEquals(_appliedChatFont, koreanV3),
+                    "Legacy v2 font did not upgrade when v3 Korean patch font arrived.");
+            }),
+            ("update notice font resolves korean patch bundle on late load without destroying patch font", () =>
+            {
+                var englishAfacad = new Font { name = GameFontLookup.LegacyGameFontName, HasHangul = false };
+                Resources.AvailableFonts = new[] { englishAfacad };
+
+                var initial = UpdateNotice.TestGetFont();
+                Require(initial.name == "Malgun Gothic", "Update notice should fall back to Malgun Gothic before patch font loads.");
+                Require(!UpdateNotice.TestHasPreferredFontUpdate(), "English-only Afacad-Regular must not trigger update notice font upgrade.");
+
+                var koreanV3 = new Font { name = GameFontLookup.KoreanPluginFontName, HasHangul = true };
+                Resources.AvailableFonts = new[] { englishAfacad, koreanV3 };
+                // Respect fast retry interval before 0.5s.
+                Require(!UpdateNotice.TestHasPreferredFontUpdate(), "Update notice font search ignored its retry interval.");
+                Time.unscaledTime = 0.5f;
+                Require(UpdateNotice.TestHasPreferredFontUpdate(), "Update notice did not detect late-loaded Korean patch font.");
+
+                var upgraded = UpdateNotice.TestGetFont();
+                Require(ReferenceEquals(upgraded, koreanV3), "Update notice did not switch to Korean patch font.");
+                Time.unscaledTime = 10f;
+                Require(!UpdateNotice.TestHasPreferredFontUpdate(), "Update notice kept signaling font update after applying primary font.");
+
+                UpdateNotice.TestReleaseFontAsset();
+                Require(initial.IsDestroyed && !koreanV3.IsDestroyed,
+                    "Update notice shutdown must destroy only its owned fallback font and preserve the Korean patch font.");
             })
         };
         foreach (var (name, run) in checks)
@@ -318,7 +379,7 @@ internal static partial class ChatOverlay
             ResetTest();
             try { run(); passed++; Console.WriteLine("PASS assets: " + name); }
             catch (Exception error) { Console.Error.WriteLine("FAIL assets: " + name + ": " + error); return 1; }
-            finally { ShutdownAssets(); }
+            finally { ShutdownAssets(); UpdateNotice.TestReleaseFontAsset(); }
         }
         Console.WriteLine($"{passed}/{checks.Length} production portrait asset checks passed. Native cleanup is simulated; no game or network was used.");
         return 0;
@@ -331,4 +392,11 @@ internal static partial class ChatOverlay
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(_respond(request));
     }
+}
+
+internal static partial class UpdateNotice
+{
+    internal static Font TestGetFont() => GetFont();
+    internal static bool TestHasPreferredFontUpdate() => HasPreferredFontUpdate();
+    internal static void TestReleaseFontAsset() => ReleaseFontAsset();
 }

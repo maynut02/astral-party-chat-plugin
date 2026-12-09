@@ -402,8 +402,18 @@ namespace AstralPartyChatPlugin
 
     internal static partial class UpdateNotice
     {
-        private static Font GetFont() => new();
-        private static void ReleaseFontAsset() { }
+        internal static Font? SimulatedPreferredFont { get; set; }
+        private static readonly Font SimulatedFallbackFont = new();
+        private static Font? _simulatedAppliedFont;
+        private static Font GetFont() => _simulatedAppliedFont = SimulatedPreferredFont ?? SimulatedFallbackFont;
+        private static bool HasPreferredFontUpdate() =>
+            SimulatedPreferredFont != null && !ReferenceEquals(_simulatedAppliedFont, SimulatedPreferredFont);
+        private static void ReleaseFontAsset()
+        {
+            SimulatedPreferredFont = null;
+            _simulatedAppliedFont = null;
+        }
+        internal static Font? AppliedFont => _simulatedAppliedFont;
         internal static FguiNode? Panel => _panel;
         internal static FguiNode? CloseButton => _closeButton;
         internal static FguiNode? RestartButton => _restartButton;

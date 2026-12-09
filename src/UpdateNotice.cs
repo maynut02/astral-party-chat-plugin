@@ -30,7 +30,7 @@ internal static partial class UpdateNotice
     private const float RetrySeconds = 5f;
     private const string FontAlias = "AstralPartyChatNotice";
 
-    private static readonly Color PanelColor = new Color32(28, 28, 28, 252);
+    private static readonly Color PanelColor = new Color32(7, 16, 20, 255);
     private static readonly Color AccentColor = new Color32(255, 0, 180, 255);
     private static readonly Color CloseColor = new Color32(52, 52, 52, 255);
     private static readonly Color SuccessColor = new Color32(120, 230, 150, 255);
@@ -74,7 +74,8 @@ internal static partial class UpdateNotice
             {
                 if (_panel.IsDisposed)
                     DisposeNodes(); // The game tore the tree down; only wrappers remain.
-                else if (!wanted || revision != _shownRevision || !_panel.IsChildOf(root) || FontLost())
+                else if (!wanted || revision != _shownRevision || !_panel.IsChildOf(root)
+                    || FontLost() || HasPreferredFontUpdate())
                 {
                     _panel.SetVisible(false);
                     _retiring = true;
@@ -166,7 +167,10 @@ internal static partial class UpdateNotice
         panel.SetOpaque(true);
         root.AddChild(panel);
         panel.SetSortingOrder(SortingOrder);
-        var background = AddGraph(panel, 0f, 0f, Width, 1f, PanelColor, 18f, 3f, AccentColor);
+        var background = Track(FguiNode.Graph(Width, 1f));
+        panel.AddChild(background);
+        background.SetXY(0f, 0f);
+        background.SetTouchable(false);
 
         AddText(panel, "채팅 플러그인 업데이트", 22, Color.white, FguiAlign.Left,
             Padding, TitleTop, Width - Padding * 2f - CloseSize, TitleHeight, wrap: false);
@@ -202,6 +206,7 @@ internal static partial class UpdateNotice
         }
         panel.SetSize(Width, height);
         background.SetSize(Width, height);
+        background.Fill(PanelColor, 18f, 3f, AccentColor);
         panel.SetXY(Margin, Margin);
         panel.SetVisible(true);
     }

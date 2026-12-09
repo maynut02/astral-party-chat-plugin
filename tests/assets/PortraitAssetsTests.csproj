@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/ChatOverlay.Assets.cs" Link="ChatOverlay.Assets.cs" />
+    <Compile Include="../../src/GameFontLookup.cs" Link="GameFontLookup.cs" />
+    <Compile Include="../../src/UpdateNotice.Assets.cs" Link="UpdateNotice.Assets.cs" />
     <Compile Include="../../src/MessagesIconData.cs" Link="MessagesIconData.cs" />
     <Compile Include="../../src/RemotePayload.cs" Link="RemotePayload.cs" />
     <Compile Include="../../src/PartyProtocol.cs" Link="PartyProtocol.cs" />

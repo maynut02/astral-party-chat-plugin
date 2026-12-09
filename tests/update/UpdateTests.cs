@@ -129,7 +129,9 @@ var tests = new List<(string Name, Func<Task> Run)>
             using var client = folder.Check(release);
             await client.RefreshTask;
             var state = client.Snapshot();
-            Check.True(state.RestartRequired && state.Severity == UpdateSeverity.Success && state.Message!.Contains("v0.3.0"), "Installed update was not announced.");
+            Check.True(state.RestartRequired && state.Severity == UpdateSeverity.Success
+                && state.Message == "v0.3.0 설치 완료\n게임을 다시 시작하면 적용됩니다",
+                "Installed update was not announced with multiline copy.");
             Check.True(client.Revision == 1, "One result must be one notice revision.");
         }
         Check.True(File.ReadAllBytes(folder.DllPath).SequenceEqual(release.Dll), "The new DLL was not installed.");
@@ -171,8 +173,10 @@ var tests = new List<(string Name, Func<Task> Run)>
             using var client = folder.Check(release, autoUpdate, bepInEx);
             await client.RefreshTask;
             var state = client.Snapshot();
-            Check.True(state.Message != null && state.Message.Contains("v0.3.0") && state.Severity == UpdateSeverity.Warning && !state.RestartRequired,
-                "The player was not told to update by hand.");
+            Check.True(state.Message != null && state.Message.Contains("v0.3.0")
+                && state.Message.Contains('\n') && !state.Message.Contains('·')
+                && state.Severity == UpdateSeverity.Warning && !state.RestartRequired,
+                "The player was not told to update by hand with multiline copy.");
             Check.True(folder.Unchanged() && release.Requests.Count == 2, "A blocked update still downloaded or installed the package.");
         }
     }),
@@ -211,7 +215,8 @@ var tests = new List<(string Name, Func<Task> Run)>
             folder.Installer.Install, _ => { }, release.PublicKey);
         await client.RefreshTask;
         var state = client.Snapshot();
-        Check.True(state.Message != null && state.Severity == UpdateSeverity.Warning && !state.RestartRequired, "A failed install was not reported.");
+        Check.True(state.Message != null && state.Message.Contains('\n') && !state.Message.Contains('·')
+            && state.Severity == UpdateSeverity.Warning && !state.RestartRequired, "A failed install was not reported with multiline copy.");
         Check.True(folder.Unchanged(), "A corrupt package changed the plugin folder.");
     }),
     ("A DLL that cannot be replaced is left intact with no staging files", async () =>
@@ -267,7 +272,9 @@ var tests = new List<(string Name, Func<Task> Run)>
         await client.RefreshTask;
         client.RestartFailed(new IOException("helper"));
         var state = client.Snapshot();
-        Check.True(state.RestartRequired && state.Severity == UpdateSeverity.Warning && client.Revision == 2, "Restart failure was not shown as a new notice.");
+        Check.True(state.RestartRequired && state.Severity == UpdateSeverity.Warning
+            && state.Message == "다시 시작하지 못했습니다\n게임을 종료한 뒤 다시 실행해 주세요"
+            && client.Revision == 2, "Restart failure was not shown as a new multiline notice.");
     }),
     ("The restart helper relaunches the same executable without Doorstop's disable flag", () =>
     {
